@@ -63,8 +63,10 @@ final class WorkCallPanel: NSObject, NSWindowDelegate {
             window.contentView = NSHostingView(rootView: WorkCallPrompt { [weak self] answer in self?.finish(answer) })
             window.center()
             self.window = window
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             window.makeKeyAndOrderFront(nil)
+            // Même si macOS refuse de passer l'app au premier plan, la fenêtre s'affiche quand même.
+            window.orderFrontRegardless()
         }
     }
 

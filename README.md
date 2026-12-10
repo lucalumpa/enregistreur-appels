@@ -18,7 +18,8 @@ Appel du 12/11/2026 à 14h05 — 6 min 20 s
 - 🤖 **Appel pour le boulot ?** À la fin de l'appel, une fenêtre te le demande. Si oui, avec un petit descriptif, l'appel est confié à Claude Code (voir plus bas).
 - 📝 **Transcription « Moi / Correspondant »** avec [whisper.cpp](https://github.com/ggml-org/whisper.cpp), entièrement sur ton Mac : rien ne part sur internet.
 - 🔇 Les phrases que le micro réentend par les haut-parleurs sont retirées, et les silences sont ignorés (détecteur de voix Silero).
-- 📁 Tout est rangé dans `~/Documents/Appels enregistrés/`.
+- 📁 Tout est rangé dans `~/Appels enregistrés/` (dans ton dossier perso, pas dans Documents : ce dossier protégé par macOS peut bloquer l’app quand ses autorisations se figent ; un ancien dossier dans Documents est déplacé tout seul).
+- 🛟 **Aucun appel perdu** : pendant l'appel, les deux voix s'écrivent au fil de l'eau dans `~/Appels enregistrés/.en-cours/` (fichiers .caf lisibles même après un plantage ou une coupure de courant). Si le micro ou la sortie son change en plein appel (AirPods…), l'enregistrement repart tout seul sans couper. Un appel interrompu est récupéré au lancement suivant (« … (récupéré).m4a »). Si le mixage final échoue, les pistes brutes restent dans un dossier « … .pistes ». Une coupure de moins de 10 s reste dans le même fichier, et un appel qui arrive pendant la sauvegarde du précédent est bien enregistré. Le Mac ne se met pas en veille pendant un appel, et avec « Lancer à l'ouverture de session », l'app se relance toute seule si elle plante.
 - 🌍 **Français ou anglais** : choisis la langue de l'app dans le menu **Langue**. La langue de l'appel est détectée automatiquement pour la transcription.
 
 > ⚠️ **Préviens toujours ton correspondant.** Enregistrer une conversation privée sans le consentement de la personne est illégal dans de nombreux pays (en France : article 226-1 du Code pénal).
@@ -70,7 +71,7 @@ macOS demande deux autorisations : **Micro** et **Enregistrement audio système*
 
 Si [Claude Code](https://claude.com/claude-code) est installé (`brew install --cask claude-code`, puis `claude` une fois pour te connecter), l'app te demande à la fin de chaque appel **« Cet appel est pour le boulot ? »**. Sur **Oui**, avec un descriptif (qui est le client, son e-mail…), une fenêtre Terminal s'ouvre avec Claude, qui reçoit la transcription.
 
-Ce que Claude fait ensuite, c'est toi qui le décides dans un fichier **`CLAUDE.md`** placé dans `~/Documents/Appels enregistrés/`. Par exemple :
+Ce que Claude fait ensuite, c'est toi qui le décides dans un fichier **`CLAUDE.md`** placé dans `~/Appels enregistrés/`. Par exemple :
 
 ```markdown
 # Traitement de mes appels boulot
@@ -81,7 +82,7 @@ Ce que Claude fait ensuite, c'est toi qui le décides dans un fichier **`CLAUDE.
 5. S'il manque une info ou que tu as un doute, pose-moi tes questions d'abord.
 ```
 
-Claude utilise les connecteurs de ton compte (Notion, agenda, mail…). Pour qu'il travaille sans te demander à chaque étape, autorise ses outils dans `~/Documents/Appels enregistrés/.claude/settings.json`. Le menu propose aussi **« Envoyer le dernier appel à Claude… »** si tu as fermé la fenêtre trop vite.
+Claude utilise les connecteurs de ton compte (Notion, agenda, mail…). Pour qu'il travaille sans te demander à chaque étape, autorise ses outils dans `~/Appels enregistrés/.claude/settings.json`. Le menu propose aussi **« Envoyer le dernier appel à Claude… »** si tu as fermé la fenêtre trop vite (il retrouve le dernier appel du dossier, même après un redémarrage).
 
 ## Si l'enregistrement automatique ne se déclenche pas
 

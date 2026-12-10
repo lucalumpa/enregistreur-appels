@@ -27,7 +27,8 @@ func isCallProcess(_ p: AudioProcess, includingMeetings: Bool = true) -> Bool {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var isRecording = false
-    @Published var isSaving = false
+    @Published var savesRunning = 0
+    var isSaving: Bool { savesRunning > 0 }
     @Published var elapsed = ""
     @Published var message: String?
     @Published var lastRecording: URL?
@@ -45,67 +46,114 @@ final class AppModel: ObservableObject {
     @Published var autoRecord = UserDefaults.standard.object(forKey: "autoRecord") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoRecord, forKey: "autoRecord") }
     }
-    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var launchAtLogin = Watchdog.isEnabled
     @Published var language = Language.current {
         didSet { Language.current = language }
     }
 
-    private let recorder = CallRecorder()
+    /// Un enregistreur neuf par appel : un nouvel appel peut démarrer pendant que le précédent se sauvegarde.
+    private var recorder: CallRecorder?
     private var startedAutomatically = false
+    /// Tu as arrêté à la main pendant cet appel : on ne relance pas avant le prochain appel.
+    private var stoppedByUserDuringCall = false
     private var startDate = Date()
     private var quietTicks = 0
     private var wasInCall = false
     private var timer: Timer?
+    private var noSleep: NSObjectProtocol?
+    /// Secondes sans appel avant d'arrêter : une coupure réseau ou un rappel rapide reste dans le même fichier.
+    private let hangUpDelay = 10
 
     init() {
+        CallRecorder.moveOldFolderIfNeeded()
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        Task { await recoverUnfinished() }
     }
 
     func start(automatically: Bool = false) {
-        guard !isRecording, !isSaving else { return }
+        guard !isRecording else { return }
+        let recorder = CallRecorder()
         do {
             try recorder.start()
+            self.recorder = recorder
             isRecording = true
             startedAutomatically = automatically
+            stoppedByUserDuringCall = false
             startDate = Date()
             quietTicks = 0
             message = nil
+            // Le Mac ne doit pas se mettre en veille pendant un appel enregistré.
+            noSleep = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled, .userInitiated],
+                                                            reason: "Enregistrement d'un appel")
             tick()
         } catch {
+            // Au prochain tour (dans 1 s), on réessaie tant que l'appel dure.
             message = L("Impossible de démarrer : ", "Couldn't start: ") + error.localizedDescription
         }
     }
 
-    func stop() {
-        guard isRecording else { return }
+    func stop(byUser: Bool = false) {
+        guard isRecording, let recorder else { return }
         isRecording = false
-        isSaving = true
+        self.recorder = nil
+        if byUser { stoppedByUserDuringCall = wasInCall }
+        if let noSleep { ProcessInfo.processInfo.endActivity(noSleep) }
+        noSleep = nil
+        savesRunning += 1
         // Un micro ouvert quelques secondes (note vocale, test) n'est pas un appel : on ne garde rien.
-        let tooShort = startedAutomatically && Date().timeIntervalSince(startDate) < 15
+        let tooShort = startedAutomatically && Date().timeIntervalSince(startDate) < Double(hangUpDelay + 5)
         Task {
+            defer { savesRunning -= 1 }
             do {
                 let recording = try await recorder.stop()
                 if tooShort {
                     try? FileManager.default.removeItem(at: recording.audio)
                     recording.discardTracks()
-                    isSaving = false
                     return
                 }
-                lastRecording = recording.audio
-                message = nil
-                isSaving = false
-                if autoTranscribe && Transcriber.isAvailable {
-                    await transcribe(recording)
-                } else {
-                    recording.discardTracks()
-                }
+                await saved(recording)
             } catch {
-                message = L("Erreur à l'enregistrement : ", "Couldn't save the recording: ") + error.localizedDescription
-                isSaving = false
+                message = L("Appel gardé en pistes brutes (dossier « .pistes ») : ", "Call kept as raw tracks (\".pistes\" folder): ")
+                    + error.localizedDescription
             }
+        }
+    }
+
+    private func saved(_ recording: Recording) async {
+        lastRecording = recording.audio
+        message = nil
+        if autoTranscribe && Transcriber.isAvailable {
+            await transcribe(recording)
+        } else {
+            recording.discardTracks()
+        }
+    }
+
+    /// Au lancement : remet au propre les appels interrompus (app plantée ou quittée, Mac éteint en plein appel).
+    private func recoverUnfinished() async {
+        for (dir, date) in CallRecorder.unfinished(except: recorder?.workDir) {
+            savesRunning += 1
+            do {
+                let recording = try await CallRecorder.finish(dir, date: date, recovered: true)
+                message = L("Appel interrompu récupéré : ", "Interrupted call recovered: ") + recording.audio.lastPathComponent
+                await saved(recording)
+            } catch {
+                message = L("Appel interrompu gardé en pistes brutes : ", "Interrupted call kept as raw tracks: ")
+                    + error.localizedDescription
+            }
+            savesRunning -= 1
+        }
+    }
+
+    /// Quitter sans rien perdre : on attend la fin de la sauvegarde en cours.
+    func quit() {
+        stop()
+        Task {
+            while savesRunning > 0 { try? await Task.sleep(for: .milliseconds(200)) }
+            NSApp.terminate(nil)
         }
     }
 
@@ -122,15 +170,25 @@ final class AppModel: ObservableObject {
                 sendToClaude(transcript: transcript, audio: recording.audio, note: note)
             }
         } catch {
-            // Les pistes restent dans le dossier temporaire ; l'audio mixé, lui, est bien enregistré.
+            // L'audio mixé, lui, est bien enregistré.
             transcriptionsRunning -= 1
             message = L("Transcription impossible : ", "Transcription failed: ") + error.localizedDescription
         }
     }
 
-    /// Pose la question pour le dernier appel (si on a raté la fenêtre).
+    /// Pose la question pour le dernier appel (si on a raté la fenêtre). Sans appel en mémoire
+    /// (app relancée, Mac redémarré), on prend le dernier appel transcrit du dossier.
     func askAgainForLastCall() {
-        guard let transcript = lastTranscript, let audio = lastRecording else { return }
+        let call: (transcript: URL, audio: URL)?
+        if let transcript = lastTranscript, let audio = lastRecording {
+            call = (transcript, audio)
+        } else {
+            call = CallRecorder.latestTranscribedCall()
+        }
+        guard let (transcript, audio) = call else {
+            message = L("Aucun appel transcrit dans le dossier.", "No transcribed call in the folder.")
+            return
+        }
         Task {
             if let note = await WorkCallPanel().ask() { sendToClaude(transcript: transcript, audio: audio, note: note) }
         }
@@ -144,13 +202,14 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Lancement à l'ouverture de session, avec relance automatique si l'app plante.
     func setLaunchAtLogin(_ on: Bool) {
         do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            if on { try Watchdog.enable() } else { Watchdog.disable() }
         } catch {
             message = L("Lancement au démarrage : ", "Launch at login: ") + error.localizedDescription
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        launchAtLogin = Watchdog.isEnabled
     }
 
     private func tick() {
@@ -161,13 +220,18 @@ final class AppModel: ObservableObject {
         guard autoRecord || startedAutomatically else { return }
         let inCall = AudioProcess.all().contains { isCallProcess($0, includingMeetings: detectMeetings) }
         defer { wasInCall = inCall }
+        if isRecording { recorder?.keepAlive() }
         if inCall {
             quietTicks = 0
-            // Seulement au début de l'appel : si tu arrêtes à la main, ça ne relance pas.
-            if !wasInCall && !isRecording && autoRecord { start(automatically: true) }
-        } else if isRecording && startedAutomatically {
-            quietTicks += 1
-            if quietTicks >= 3 { stop() } // l'appel est fini depuis 3 s
+            // Tant que l'appel dure et qu'on n'enregistre pas, on (re)démarre : même si un démarrage a raté
+            // ou si l'appel a commencé pendant la sauvegarde du précédent. Sauf si tu as arrêté à la main.
+            if !isRecording && autoRecord && !stoppedByUserDuringCall { start(automatically: true) }
+        } else {
+            stoppedByUserDuringCall = false
+            if isRecording && startedAutomatically {
+                quietTicks += 1
+                if quietTicks >= hangUpDelay { stop() } // plus d'appel depuis 10 s : c'est raccroché
+            }
         }
     }
 }
@@ -178,14 +242,13 @@ struct MenuContent: View {
     var body: some View {
         if model.isRecording {
             Text(L("● Enregistrement en cours — ", "● Recording — ") + model.elapsed)
-            Button(L("Arrêter l'enregistrement", "Stop recording")) { model.stop() }
+            Button(L("Arrêter l'enregistrement", "Stop recording")) { model.stop(byUser: true) }
                 .keyboardShortcut("s")
-        } else if model.isSaving {
-            Text(L("Enregistrement du fichier…", "Saving file…"))
         } else {
             Button(L("Enregistrer maintenant", "Record now")) { model.start() }
                 .keyboardShortcut("r")
         }
+        if model.isSaving { Text(L("Enregistrement du fichier…", "Saving file…")) }
         if model.transcriptionsRunning > 0 { Text(L("Transcription en cours…", "Transcribing…")) }
         if let message = model.message { Text(message) }
 
@@ -203,7 +266,7 @@ struct MenuContent: View {
         } else {
             Text(L("Transcription : installe whisper-cpp et son modèle", "Transcription: install whisper-cpp and its model"))
         }
-        Toggle(L("Lancer à l'ouverture de session", "Launch at login"), isOn: Binding(
+        Toggle(L("Lancer à l'ouverture de session (et relancer si elle plante)", "Launch at login (and relaunch after a crash)"), isOn: Binding(
             get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
         Picker(L("Langue", "Language"), selection: $model.language) {
             ForEach(Language.allCases) { Text($0.label).tag($0) }
@@ -215,9 +278,10 @@ struct MenuContent: View {
         }
         if let transcript = model.lastTranscript {
             Button(L("Lire la dernière transcription", "Open last transcript")) { NSWorkspace.shared.open(transcript) }
-            if WorkCall.isAvailable {
-                Button(L("Envoyer le dernier appel à Claude…", "Send last call to Claude…")) { model.askAgainForLastCall() }
-            }
+        }
+        // Toujours là : si la fenêtre « pour le boulot ? » a raté, même après un redémarrage.
+        if WorkCall.isAvailable {
+            Button(L("Envoyer le dernier appel à Claude…", "Send last call to Claude…")) { model.askAgainForLastCall() }
         }
         Button(L("Ouvrir le dossier des appels", "Open recordings folder")) {
             try? FileManager.default.createDirectory(at: CallRecorder.folder, withIntermediateDirectories: true)
@@ -225,7 +289,7 @@ struct MenuContent: View {
         }
         Text(L("Pense à prévenir ton correspondant.", "Remember to tell the other person."))
         Divider()
-        Button(L("Quitter", "Quit")) { model.stop(); NSApp.terminate(nil) }
+        Button(L("Quitter", "Quit")) { model.quit() }
             .keyboardShortcut("q")
     }
 }
@@ -271,6 +335,19 @@ enum Main {
             }
             return
         }
+        // `--recuperer` : remet au propre les appels interrompus (comme au lancement), sans interface.
+        if CommandLine.arguments.contains("--recuperer") {
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                for (dir, date) in CallRecorder.unfinished(except: nil) {
+                    do { print("OK \(try await CallRecorder.finish(dir, date: date, recovered: true).audio.path)") }
+                    catch { print("PISTES \(error.localizedDescription)") }
+                }
+                done.signal()
+            }
+            done.wait()
+            return
+        }
         // `--test N` : enregistre N secondes puis affiche le fichier produit.
         if let i = CommandLine.arguments.firstIndex(of: "--test") {
             let seconds = Double(CommandLine.arguments.dropFirst(i + 1).first ?? "") ?? 5
@@ -295,6 +372,8 @@ enum Main {
             done.wait()
             return
         }
+        // Une seule copie de l'app à la fois, surveillée par launchd pour repartir si elle plante.
+        guard Watchdog.startup() else { return }
         EnregistreurAppelsApp.main()
     }
 }
