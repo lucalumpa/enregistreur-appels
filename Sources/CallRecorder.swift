@@ -94,12 +94,47 @@ struct Recording {
 
 /// Enregistre le micro (ta voix) et le son système (ton correspondant), puis mixe les deux dans un .m4a.
 final class CallRecorder {
-    /// ~/Documents/Appels enregistrés (ou Call Recordings) : on garde le dossier existant si la langue change.
+    private static let folderNames = ["Appels enregistrés", "Call Recordings"]
+
+    /// ~/Appels enregistrés (ou Call Recordings), directement dans le dossier perso : on garde le dossier existant
+    /// si la langue change. Pas dans Documents : c'est un dossier protégé par macOS, et quand son service
+    /// d'autorisations se fige, tout ce qui y touche (l'app, le Terminal, Claude) reste bloqué.
     static var folder: URL {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let names = ["Appels enregistrés", "Call Recordings"]
-        let existing = names.first { FileManager.default.fileExists(atPath: documents.appendingPathComponent($0).path) }
-        return documents.appendingPathComponent(existing ?? L(names[0], names[1]), isDirectory: true)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let existing = folderNames.first { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) }
+        return home.appendingPathComponent(existing ?? L(folderNames[0], folderNames[1]), isDirectory: true)
+    }
+
+    /// Une seule fois : déménage l'ancien dossier ~/Documents/Appels enregistrés vers le dossier perso
+    /// (appels, transcriptions, CLAUDE.md et réglages de Claude compris).
+    static func moveOldFolderIfNeeded() {
+        let doneKey = "dossierSortiDeDocuments"
+        guard !UserDefaults.standard.bool(forKey: doneKey) else { return }
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for name in folderNames {
+            let old = documents.appendingPathComponent(name, isDirectory: true)
+            let new = home.appendingPathComponent(name, isDirectory: true)
+            guard fm.fileExists(atPath: old.path), !fm.fileExists(atPath: new.path) else { continue }
+            do { try fm.moveItem(at: old, to: new) } catch { return } // on réessaiera au prochain lancement
+        }
+        UserDefaults.standard.set(true, forKey: doneKey)
+    }
+
+    /// Le dernier appel transcrit trouvé dans le dossier (marche aussi après avoir quitté l'app).
+    static func latestTranscribedCall() -> (transcript: URL, audio: URL)? {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let date = { (url: URL) in
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        }
+        let transcripts = files.filter { $0.pathExtension == "txt" }.sorted { date($0) > date($1) }
+        for transcript in transcripts {
+            let audio = transcript.deletingPathExtension().appendingPathExtension("m4a")
+            if FileManager.default.fileExists(atPath: audio.path) { return (transcript, audio) }
+        }
+        return nil
     }
 
     private let tap = SystemAudioTap()

@@ -58,6 +58,7 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
 
     init() {
+        CallRecorder.moveOldFolderIfNeeded()
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -128,9 +129,19 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Pose la question pour le dernier appel (si on a raté la fenêtre).
+    /// Pose la question pour le dernier appel (si on a raté la fenêtre). Sans appel en mémoire
+    /// (app relancée, Mac redémarré), on prend le dernier appel transcrit du dossier.
     func askAgainForLastCall() {
-        guard let transcript = lastTranscript, let audio = lastRecording else { return }
+        let call: (transcript: URL, audio: URL)?
+        if let transcript = lastTranscript, let audio = lastRecording {
+            call = (transcript, audio)
+        } else {
+            call = CallRecorder.latestTranscribedCall()
+        }
+        guard let (transcript, audio) = call else {
+            message = L("Aucun appel transcrit dans le dossier.", "No transcribed call in the folder.")
+            return
+        }
         Task {
             if let note = await WorkCallPanel().ask() { sendToClaude(transcript: transcript, audio: audio, note: note) }
         }
@@ -215,9 +226,10 @@ struct MenuContent: View {
         }
         if let transcript = model.lastTranscript {
             Button(L("Lire la dernière transcription", "Open last transcript")) { NSWorkspace.shared.open(transcript) }
-            if WorkCall.isAvailable {
-                Button(L("Envoyer le dernier appel à Claude…", "Send last call to Claude…")) { model.askAgainForLastCall() }
-            }
+        }
+        // Toujours là : si la fenêtre « pour le boulot ? » a raté, même après un redémarrage.
+        if WorkCall.isAvailable {
+            Button(L("Envoyer le dernier appel à Claude…", "Send last call to Claude…")) { model.askAgainForLastCall() }
         }
         Button(L("Ouvrir le dossier des appels", "Open recordings folder")) {
             try? FileManager.default.createDirectory(at: CallRecorder.folder, withIntermediateDirectories: true)
